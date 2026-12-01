@@ -13,6 +13,9 @@ from pathlib import Path
 import yaml
 
 GEX_ADAPTER = "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT"
+DEFAULT_ADAPTER_OPTIONS = f"-A {GEX_ADAPTER} --minimum-length 20"
+# cutadapt options owned by the helper, they would break the pass chaining
+RESERVED_CUTADAPT_OPTIONS = {"-o", "-p", "--output", "--paired-output", "-j", "--cores"}
 BASES = set("ACGT")
 LIBRARY_TYPES = ("GEX", "CaTCHseq")
 STAGED_CONFIG = "config.yaml"
@@ -281,6 +284,14 @@ def run_command(command, what, log_path=None):
         fail(f"{what} failed with exit code {result.returncode}")
 
 
+def parse_cutadapt_options(flag, text):
+    options = shlex.split(text)
+    reserved = sorted({option for option in options if option.split("=")[0] in RESERVED_CUTADAPT_OPTIONS})
+    if reserved:
+        fail(f"{flag} must not contain {', '.join(reserved)}, input, output and threads are set by the helper")
+    return options
+
+
 def read_log_stats(log_path):
     if not log_path.is_file():
         return {}
@@ -335,7 +346,16 @@ def parse_args(argv=None):
         choices=LIBRARY_TYPES,
         help="GEX libraries are adapter trimmed, CaTCHseq libraries are not",
     )
-    parser.add_argument("--min-length", type=int, default=20, help="cutadapt minimum length")
+    parser.add_argument(
+        "--adapter-options",
+        default=DEFAULT_ADAPTER_OPTIONS,
+        help="GEX only: cutadapt options of the adapter trimming pass, empty skips the pass",
+    )
+    parser.add_argument(
+        "--polya-options",
+        default="",
+        help="GEX only: cutadapt options of the poly(A) trimming pass, run after the adapter pass, empty skips the pass",
+    )
     parser.add_argument("--pipspeak-bin", default="pipspeak", help="pipspeak executable")
     parser.add_argument("--cutadapt-bin", default="cutadapt", help="cutadapt executable")
     parser.add_argument("--cb-whitelist-out", default=None, help="optional CB-only whitelist output")
@@ -352,8 +372,14 @@ def main(argv=None):
         fail("--threads must be positive")
     if args.offset < 0 or args.umi_offset < 0:
         fail("--offset and --umi-offset must not be negative")
-    if args.min_length < 0:
-        fail("--min-length must not be negative")
+    trim_passes = [
+        (name, parse_cutadapt_options(flag, text))
+        for name, flag, text in (
+            ("cutadapt", "--adapter-options", args.adapter_options),
+            ("polya_cutadapt", "--polya-options", args.polya_options),
+        )
+        if text.strip()
+    ]
 
     r1_files = [Path(path) for path in args.r1]
     r2_files = [Path(path) for path in args.r2]
@@ -426,28 +452,39 @@ def main(argv=None):
         f"fraction {stats.get('fraction_passing')})"
     )
 
-    if args.library_type == "GEX":
-        cutadapt_log = Path(f"{pipspeak_prefix}_cutadapt.log")
-        command = [
-            args.cutadapt_bin,
-            "--cores",
-            str(args.threads),
-            "-A",
-            GEX_ADAPTER,
-            "--minimum-length",
-            str(args.min_length),
-            "-o",
-            str(out_r1),
-            "-p",
-            str(out_r2),
-            str(converted_r1),
-            str(converted_r2),
-        ]
-        run_command(command, "cutadapt", cutadapt_log)
+    if args.library_type == "GEX" and trim_passes:
+        current = (converted_r1, converted_r2)
+        for index, (name, options) in enumerate(trim_passes):
+            last = index == len(trim_passes) - 1
+            if last:
+                target = (out_r1, out_r2)
+            else:
+                target = tuple(Path(f"{pipspeak_prefix}_{name}_R{mate}.fq.gz") for mate in (1, 2))
+            cutadapt_log = Path(f"{pipspeak_prefix}_{name}.log")
+            run_command(
+                [
+                    args.cutadapt_bin,
+                    "--cores",
+                    str(args.threads),
+                    *options,
+                    "-o",
+                    str(target[0]),
+                    "-p",
+                    str(target[1]),
+                    str(current[0]),
+                    str(current[1]),
+                ],
+                name,
+                cutadapt_log,
+            )
+            if current != (converted_r1, converted_r2):
+                for path in current:
+                    path.unlink()
+            current = target
+            log(f"{name} report written to {cutadapt_log}")
         for path in (out_r1, out_r2):
             if not path.is_file() or path.stat().st_size == 0:
                 fail(f"cutadapt did not produce a non empty {path}")
-        log(f"cutadapt report written to {cutadapt_log}")
     else:
         shutil.move(str(converted_r1), str(out_r1))
         shutil.move(str(converted_r2), str(out_r2))

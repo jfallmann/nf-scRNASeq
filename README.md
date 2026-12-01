@@ -126,10 +126,21 @@ files are left untouched. For VBCF `24CB12UMI` barcodes use the defaults
 
 Mapping and counting follow the VBCF defaults. STARsolo runs with `--soloCBwhitelist None`
 (the pipspeak whitelist is not used for mapping), `--soloCellFilter EmptyDrops_CR 5000 0.99 10
-45000 90000 500 0.01 20000 0.001 10000` and `--clip3pNbases 45` (`--pipseq_clip3p`, set it to `0`
-to disable). A `CellNumber` in the samplesheet replaces the expected-cell value of 5000. The
+45000 90000 500 0.01 20000 0.001 10000`. `--clip3pNbases` (`--pipseq_clip3p`) defaults to `0`; the
+previous VBCF value is `45`, use it when the poly(A) pass below is disabled. A `CellNumber` in the
+samplesheet replaces the expected-cell value of 5000. The
 counts passed to the downstream steps come from the `GeneFull` matrix (exons and introns) instead
 of the exonic-only `Gene` matrix.
+
+GEX R2 is trimmed in two cutadapt passes after pipspeak, first for the Illumina adapter and then for
+3' poly(A) read-through. The options of both passes are the `cutadapt` map of the `PIPseq` entry of
+`params.chemistries` (`nextflow/conf/chemistry.config`): `adapter` (default `-A
+AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT --minimum-length 20`) runs first, `polyA` (default `-A A{15} -O 15
+-e 0.1 --minimum-length 0:25 --pair-filter=any`) second. The polyA pass cuts R2 at the first run of
+at least 15 As and drops pairs whose R2 is shorter than 25 nt after the cut. An empty string skips a
+pass; input, output and thread options are set by the pipeline and rejected in these strings.
+Override single entries in a custom config, for example
+`params { chemistries { PIPseq { cutadapt { polyA = '' } } } }` to skip poly(A) trimming.
 
 ## Output
 

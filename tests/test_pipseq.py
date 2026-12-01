@@ -14,6 +14,7 @@ CONFIG_DIR = REPO / "nextflow" / "conf" / "pipseq"
 PIPSPEAK_IMAGE = "ghcr.io/obenauflab/pipspeak:latest"
 R_IMAGE = "ghcr.io/obenauflab/catchseq:latest"
 GEX_ADAPTER = "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT"
+POLYA_OPTIONS = "--polya-options=-A A{15} -O 15 -e 0.1 --minimum-length 0:25 --pair-filter=any"
 NEXTFLOW = os.environ.get("NEXTFLOW_BIN") or shutil.which("nextflow")
 
 BC1 = "TCCGTAGT"
@@ -449,6 +450,54 @@ class PreparePipseqTest(PipseqTestCase):
         result = self.run_helper(*self.helper_args("linked"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("is a symlink", result.stderr)
+
+    def test_polya_trimmed_and_short_pairs_dropped(self):
+        cdna = "ACGTTGCAGGCTAACGTTCGATCGGATCCAGT"
+        junk = "CCCGACGGGCTTCCCAAACAAGTG"
+        records_r2 = [
+            ("keep", cdna + "A" * 20 + junk),
+            ("short", "ACGTACGTAC" + "A" * 20 + junk),
+            ("nopolya", cdna),
+        ]
+        self.write_lane([(name, read1()) for name, _ in records_r2], records_r2)
+        result = self.run_helper(*self.helper_args("pa", extra=[POLYA_OPTIONS]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out_r1 = read_fastq(self.workdir / "pa_R1.fastq.gz")
+        out_r2 = read_fastq(self.workdir / "pa_R2.fastq.gz")
+        self.assertEqual([name.split()[0] for name, _ in out_r2], ["keep", "nopolya"])
+        self.assertEqual(len(out_r1), len(out_r2))
+        self.assertEqual(dict((n.split()[0], q) for n, q in out_r2)["keep"], cdna)
+        self.assertEqual(dict((n.split()[0], q) for n, q in out_r2)["nopolya"], cdna)
+        self.assertTrue((self.workdir / "pipspeak" / "pa_polya_cutadapt.log").is_file())
+        self.assertFalse(list((self.workdir / "pipspeak").glob("*_adapter_R*.fq.gz")))
+
+    def test_polya_pass_skipped_when_options_empty(self):
+        cdna = "ACGTTGCAGGCTAACGTTCGATCGGATCCAGT"
+        r2 = cdna + "A" * 20 + "CCCGACGGGCTTCCCAAACAAGTG"
+        self.write_lane([("a", read1())], [("a", r2)])
+        result = self.run_helper(*self.helper_args("nopa", extra=["--polya-options="]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_fastq(self.workdir / "nopa_R2.fastq.gz")[0][1], r2)
+        self.assertFalse((self.workdir / "pipspeak" / "nopa_polya_cutadapt.log").exists())
+
+    def test_adapter_pass_skipped_when_options_empty(self):
+        self.write_lane([("a", read1())], [("a", gex_r2())])
+        result = self.run_helper(*self.helper_args("noad", extra=["--adapter-options="]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_fastq(self.workdir / "noad_R2.fastq.gz")[0][1], gex_r2())
+
+    def test_polya_options_are_applied(self):
+        cdna = "ACGTTGCAGGCTAACGTTCGATCGGATCCAGT"
+        self.write_lane([("a", read1())], [("a", cdna + "A" * 12 + "CCCGACGGGCTTCCCAAACAAGTG")])
+        result = self.run_helper(*self.helper_args("pa10", extra=["--polya-options=-A A{10} -O 10 --minimum-length 0:25"]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_fastq(self.workdir / "pa10_R2.fastq.gz")[0][1], cdna)
+
+    def test_reserved_cutadapt_options_rejected(self):
+        self.write_lane([("a", read1())], [("a", gex_r2())])
+        result = self.run_helper(*self.helper_args("bad", extra=["--polya-options=-A A{15} -o other.fq"]))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--polya-options must not contain -o", result.stderr)
 
     def test_cutadapt_log_emitted(self):
         self.write_lane([("ok", read1())], [("ok", gex_r2())])

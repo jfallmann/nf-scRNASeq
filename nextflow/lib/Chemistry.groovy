@@ -49,7 +49,7 @@ class Chemistry {
             geometry = mergeGeometry(key, geometry, parsed)
             options = parsed
         }
-        return [name: key, mode: mode, geometry: geometry, starOptions: options]
+        return [name: key, mode: mode, geometry: geometry, starOptions: options, cutadapt: cutadaptOf(key, definition)]
     }
 
     static String starArgs(Map resolved) {
@@ -124,6 +124,27 @@ class Chemistry {
             resolved.umiStart = resolved.cbStart + resolved.cbLen
         }
         return resolved
+    }
+
+    private static final List CUTADAPT_PASSES = ['adapter', 'polyA']
+
+    private static Map cutadaptOf(String key, Map definition) {
+        def source = definition.cutadapt
+        def passes = [:]
+        CUTADAPT_PASSES.each { passes[it] = '' }
+        if (source == null) {
+            return passes
+        }
+        if (!(source instanceof Map)) {
+            throw new IllegalArgumentException("chemistry '${key}' cutadapt must be a map with the keys ${CUTADAPT_PASSES.join(', ')}")
+        }
+        source.each { pass, value ->
+            if (!(pass.toString() in CUTADAPT_PASSES)) {
+                throw new IllegalArgumentException("chemistry '${key}' cutadapt has unknown pass '${pass}', supported passes are ${CUTADAPT_PASSES.join(', ')}")
+            }
+            passes[pass.toString()] = (value == null) ? '' : value.toString().trim()
+        }
+        return passes
     }
 
     private static Map optionsOf(String key, Map definitions) {

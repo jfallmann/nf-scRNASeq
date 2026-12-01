@@ -296,6 +296,7 @@ process preprocessPipseq {
 
     script:
     def exactFlag = objectFlag(params.pipseqExact, 'pipseq_exact') ? '--exact' : ''
+    def cutadapt = Chemistry.resolve('PIPseq', params).cutadapt
     def r1Args = (r1 instanceof List ? r1 : [r1]).collect { sq(it) }.join(' ')
     def r2Args = (r2 instanceof List ? r2 : [r2]).collect { sq(it) }.join(' ')
     def stagedLists = (barcodeFiles instanceof List ? barcodeFiles : [barcodeFiles])
@@ -316,6 +317,8 @@ process preprocessPipseq {
         --umi-offset ${params.pipseqUmiOffset} \
         --threads ${task.cpus} \
         --library-type ${sq(meta.librarytype)} \
+        --adapter-options=${sq(cutadapt.adapter)} \
+        --polya-options=${sq(cutadapt.polyA)} \
         ${exactFlag}
     """
 }

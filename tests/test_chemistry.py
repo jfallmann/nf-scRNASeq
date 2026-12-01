@@ -41,7 +41,7 @@ SMART_OPTIONS = (
 PIPSEQ_OPTIONS = (
     "--soloType CB_UMI_Simple --soloBarcodeReadLength 0 --soloCBstart 1 "
     "--soloCBlen 24 --soloUMIstart 25 --soloUMIlen 12 --soloStrand Forward "
-    "--soloCBmatchWLtype 1MM_multi_Nbase_pseudocounts --soloUMIfiltering MultiGeneUMI_CR "
+    "--soloUMIfiltering MultiGeneUMI_CR "
     "--soloUMIdedup 1MM_CR --soloCellFilter EmptyDrops_CR"
 )
 
@@ -147,6 +147,19 @@ workflow {
     file(params.dump).text = lines.join('\\n') + '\\n'
 }
 """
+
+CUTADAPT_HARNESS = """include { star_mapping } from '__MAIN__'
+
+workflow {
+    def resolved = Chemistry.resolve(params.name, params)
+    file(params.dump).text = [resolved.cutadapt.adapter, resolved.cutadapt.polyA].join('\\t') + '\\n'
+}
+"""
+
+PIPSEQ_CUTADAPT = (
+    "-A AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT --minimum-length 20",
+    "-A A{15} -O 15 -e 0.1 --minimum-length 0:25 --pair-filter=any",
+)
 
 PROCESS_HARNESS = """include { star_mapping } from '__MAIN__'
 
@@ -298,6 +311,60 @@ class ResolverTest(ChemistryTestCase):
             "--bcStart 2 --bcLength 20 --umiStart 22 --umiLength 9",
         )
         self.assertEqual(rows["10X"], EXPECTED["10X"])
+
+    def cutadapt(self, name, config=None):
+        harness = self.write_harness("cutadapt.nf", CUTADAPT_HARNESS)
+        dump = self.root / "cutadapt.tsv"
+        result = self.run_nextflow(
+            harness, "--name", name, "--dump", dump, config=config
+        )
+        return result, dump
+
+    def test_pipseq_cutadapt_defaults(self):
+        result, dump = self.cutadapt("PIPseq")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(tuple(dump.read_text().rstrip("\n").split("\t")), PIPSEQ_CUTADAPT)
+
+    def test_chemistry_without_cutadapt_skips_passes(self):
+        result, dump = self.cutadapt("10X")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(dump.read_text(), "\t\n")
+
+    def test_pipseq_cutadapt_override(self):
+        config = self.root / "cutadapt.config"
+        config.write_text(
+            "params {\n"
+            "    chemistries {\n"
+            "        PIPseq {\n"
+            "            cutadapt {\n"
+            "                polyA = ''\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        result, dump = self.cutadapt("PIPseq", config=config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            tuple(dump.read_text().rstrip("\n").split("\t")), (PIPSEQ_CUTADAPT[0], "")
+        )
+
+    def test_unknown_cutadapt_pass_rejected(self):
+        config = self.root / "badpass.config"
+        config.write_text(
+            "params {\n"
+            "    chemistries {\n"
+            "        PIPseq {\n"
+            "            cutadapt {\n"
+            "                polya = '-A A{15}'\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        result, _ = self.cutadapt("PIPseq", config=config)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown pass 'polya'", result.stdout + result.stderr)
 
     def test_legacy_string_override(self):
         legacy = (
