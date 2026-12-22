@@ -233,6 +233,7 @@ def helpMessage() {
                 --output_sce            Process/publish SingleCellExperiment objects (true/false, default: ${params.output_sce})
                 --output_anndata        Publish AnnData .h5ad objects (true/false, default: ${params.output_anndata})
                 --run_sct               Run SCTransform and SCT reductions/clustering (true/false, default: ${params.run_sct})
+                --output_sam            STARsolo: also write the BAM as gzipped SAM text, <sample>_mapped.sam.gz (true/false, default: ${params.output_sam})
                 --pval_cutoff           P-value cutoff for DE analysis (default: ${params.pvalcutoff})
                 --lfc_cutoff            Log-fold-change cutoff for DE analysis (default: ${params.lfccutoff})
                 --run_pathways          Run decoupleR/progeny pathway inference, needs network access (true/false, default: ${params.run_pathways})
@@ -834,7 +835,7 @@ process star_mapping{
     tuple val(sampleName), path("${sampleName}_raw_feature_bc_matrix"), emit: cell_data_raw
     tuple val(sampleName), path("${sampleName}_filtered_barcodes.tsv.gz"), emit: cell_ids_filtered
     tuple val(sampleName), path("${sampleName}_raw_barcodes.tsv.gz"), emit: cell_ids_raw
-    tuple val(sampleName), path("*_mapped.sam.gz"), emit: sam
+    tuple val(sampleName), path("*_mapped.sam.gz"), optional: true, emit: sam
     tuple val(sampleName), path("*.bam"), emit: bam
     tuple val(sampleName), path("*.bai"), emit: bai
     tuple val(sampleName), path("*.log"), emit: logs
@@ -915,11 +916,13 @@ process star_mapping{
     of = sampleName+'.Aligned.sortedByCoord.out.bam'
     gf = of.replaceAll(/\Q.Aligned.sortedByCoord.out.bam\E/,"_mapped.sam.gz")
     gb = of.replaceAll(/\Q.Aligned.sortedByCoord.out.bam\E/,"_mapped.bam")
+    // --output_sam: the BAM also as gzipped SAM text, off by default (slow for large pools)
+    samExport = objectFlag(params.output_sam, 'output_sam') ? "&& samtools view -@ ${task.cpus} -h ${of} | \$ZIP > ${gf} " : ''
 
     """
     # multithreaded compression; gzip where bgzip is missing (native runs)
     ZIP="gzip"; command -v bgzip > /dev/null 2>&1 && ZIP="bgzip -@ ${task.cpus}"
-    STAR ${starparams} --runThreadN ${task.cpus} --genomeDir ${idxdir} --readFilesCommand zcat --readFilesIn <(cat ${read1}) <(cat ${read2}) --outFileNamePrefix ${sampleName}. --outReadsUnmapped Fastx && samtools view -@ ${task.cpus} -h ${of} | \$ZIP > ${gf} && touch ${sampleName}.Unmapped.out.mate1 ${sampleName}.Unmapped.out.mate2 && cat ${sampleName}.Unmapped.out.mate1 | paste - - - - |tr \"\\t\" \"\\n\"| \$ZIP > ${sampleName}_R1_unmapped.fastq.gz && cat ${sampleName}.Unmapped.out.mate2| paste - - - - |tr \"\\t\" \"\\n\"| \$ZIP > ${sampleName}_R2_unmapped.fastq.gz && mv *Log.out ${sampleName}_mapping.log
+    STAR ${starparams} --runThreadN ${task.cpus} --genomeDir ${idxdir} --readFilesCommand zcat --readFilesIn <(cat ${read1}) <(cat ${read2}) --outFileNamePrefix ${sampleName}. --outReadsUnmapped Fastx ${samExport}&& touch ${sampleName}.Unmapped.out.mate1 ${sampleName}.Unmapped.out.mate2 && cat ${sampleName}.Unmapped.out.mate1 | paste - - - - |tr \"\\t\" \"\\n\"| \$ZIP > ${sampleName}_R1_unmapped.fastq.gz && cat ${sampleName}.Unmapped.out.mate2| paste - - - - |tr \"\\t\" \"\\n\"| \$ZIP > ${sampleName}_R2_unmapped.fastq.gz && mv *Log.out ${sampleName}_mapping.log
 
     mv ${of} ${gb}
     samtools index ${gb}
@@ -1156,6 +1159,7 @@ workflow{
  |   output_sce              : ${params.output_sce}
  |   output_anndata          : ${params.output_anndata}
  |   run_sct                 : ${params.run_sct}
+ |   output_sam              : ${params.output_sam}
  |   pval_cutoff             : ${params.pvalcutoff}
  |   lfc_cutoff              : ${params.lfccutoff}
  |   run_pathways            : ${params.run_pathways}
@@ -1237,6 +1241,8 @@ workflow{
             validate_pipseq_geometry()
         }
         def pipseqConfig = pipseqLibraries ? resolvePipspeakConfig(params.pipseqConfig) : null
+
+        objectFlag(params.output_sam, 'output_sam')   // fail early on a wrong value, star_mapping reads it the same way
 
         // The DE step tests every condition against --baseline and skips every contrast if it is
         // none of them: say so now, not only in the skip table at the end of the run

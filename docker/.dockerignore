@@ -1,0 +1,5 @@
+# Build context of the main image (docker build -f docker/Dockerfile docker), which copies only
+# data and scripts: keep the inputs of the Cell Ranger image (the 10x tarball) out of it
+cellranger
+.pytest_cache
+**/__pycache__

@@ -299,6 +299,8 @@ class OcmWorkflowTest(unittest.TestCase):
             self.assertIn(process, output)
 
         star = run / "OUT" / "RAWMAPPING" / "STAR"
+        # no SAM text export without --output_sam
+        self.assertEqual(list(star.glob("*/*.sam.gz")), [])
         summary = (star / "OCMpool-pool" / "OCMpool-pool_ocm_split.tsv").read_text().splitlines()
         self.assertIn("raw\tA_ctrl_1\tOB1\t3\t3\t11", summary)
         self.assertIn("raw\tB_trt_1\tOB2\t3\t3\t11", summary)
@@ -307,6 +309,16 @@ class OcmWorkflowTest(unittest.TestCase):
         self.assertEqual(read_gz_lines(star / "B_trt_1" / "B_trt_1_raw_feature_bc_matrix" / "barcodes.tsv.gz"), self.cells["OB2"])
         self.assertEqual(read_gz_lines(star / "A_ctrl_1" / "A_ctrl_1_filtered_feature_bc_matrix" / "barcodes.tsv.gz"), self.cells["OB1"][:2])
         self.assert_samples_preprocessed(output, ("A_ctrl_1", "B_trt_1", "C_ctrl_1"))
+
+    def test_sam_export_on_request(self):
+        run, result = self.run_pipeline("sam", "STAR", "samplesheet_ocm.csv", "--output_sam", "true")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        sam = run / "OUT" / "RAWMAPPING" / "STAR" / "OCMpool-pool" / "OCMpool-pool_mapped.sam.gz"
+        self.assertTrue(sam.is_file(), output)
+        # the samtools stub passes the (stub) BAM through; it has to come out gzip-readable
+        with gzip.open(sam, "rt") as handle:
+            handle.read()
 
     def test_star_index_with_trailing_slash_and_no_idx_link(self):
         # an index built outside the pipeline has no <index>.idx link next to it, and a trailing

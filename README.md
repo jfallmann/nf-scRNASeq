@@ -170,8 +170,16 @@ image: whether 10x's licence allows redistributing the binaries is not verified.
 image built from the Cell Ranger tarball you downloaded from 10x, with Cell Ranger installed outside
 directories a cluster bind mounts over (e.g. `/opt/cellranger-11.0.0`, not `/software`, which CBE
 mounts over the image's copy) and on `PATH`. The default `ghcr.io/obenauflab/cellranger:11.0.0`
-only names such an image and is not published. With Apptainer,
-`--cellranger_container` can also be a local image file (`/path/to/cellranger.sif`).
+only names such an image and is not published. `docker/cellranger/` has the recipes, both expect
+`cellranger-11.0.0.tar.xz` from 10x in that directory (it is git-ignored):
+
+```bash
+apptainer build cellranger-11.0.0.sif cellranger-11.def   # in docker/cellranger/, e.g. as a cluster job with ~16 GB
+docker build -t cellranger:11.0.0 docker/cellranger        # Docker
+```
+
+Pass the Docker tag, or with Apptainer the image file (`/path/to/cellranger-11.0.0.sif`), as
+`--cellranger_container`.
 Alternatively `--cellranger_path` points at a Cell Ranger installation on the file system (its
 directory, e.g. `/path/to/cellranger-11.0.0`, or the `cellranger` executable in it): the three
 processes then run without container with that directory first on `PATH`, so it has to be on a
@@ -221,6 +229,7 @@ defaults. The analysis defaults are:
 | `--output_sce` | `false` | build and publish `SingleCellExperiment` objects |
 | `--output_anndata` | `false` | publish AnnData `.h5ad` objects |
 | `--run_sct` | `true` | run SCTransform and its reductions/clustering |
+| `--output_sam` | `false` | STARsolo also writes the BAM as gzipped SAM text (`<library>_mapped.sam.gz`); unused by the pipeline, slow for large libraries |
 | `--run_pathways` | `false` | decoupleR/progeny pathway inference (needs network access, not exercised by the baseline tests) |
 | `--de_rds` | `null` | run only the DE step on precomputed Seurat `.rds`/`.rds.gz` files (comma separated); no mapping |
 

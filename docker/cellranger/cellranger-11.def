@@ -1,0 +1,35 @@
+Bootstrap: docker
+From: debian:trixie-slim
+
+# Cell Ranger 11.0.0 for Apptainer, built from the 10x Genomics binary tarball, which is not part
+# of this repository: download cellranger-11.0.0.tar.xz from 10x Genomics (accepting their licence)
+# into this directory, then build here, e.g. as a cluster job with ~16 GB memory:
+#
+#   apptainer build cellranger-11.0.0.sif cellranger-11.def
+#
+# and run the pipeline with --cellranger_container /path/to/cellranger-11.0.0.sif. Do not publish
+# the image, see README "Cell Ranger versions". Cell Ranger lives under /opt, not under a directory
+# a cluster bind mounts over the image (e.g. /software on CBE).
+
+%files
+    cellranger-11.0.0.tar.xz /opt/cellranger-11.0.0.tar.xz
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    # procps: Nextflow needs `ps`; the rest are runtime basics of the cellranger wrappers
+    apt-get update
+    apt-get install -y --no-install-recommends procps ca-certificates curl less xz-utils
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+    tar -xJf /opt/cellranger-11.0.0.tar.xz -C /opt
+    rm /opt/cellranger-11.0.0.tar.xz
+
+%environment
+    export PATH=/opt/cellranger-11.0.0:$PATH
+    export LC_ALL=C.UTF-8
+
+%test
+    cellranger --version
+
+%labels
+    Version 11.0.0
+    Description 10x Genomics Cell Ranger 11.0.0
