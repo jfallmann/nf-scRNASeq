@@ -73,7 +73,7 @@ print(f"STAR stub: {prefix} whitelist {wl_arg}", file=sys.stderr)
 
 SAMTOOLS_STUB = """#!/bin/bash
 case "$1" in
-    view) shift; [ "$1" = "-h" ] && shift; cat "$1" ;;
+    view) shift; while [ "${1#-}" != "$1" ]; do [ "$1" = "-@" ] && shift; shift; done; cat "$1" ;;
     index) : > "$1.bai" ;;
 esac
 """
@@ -279,6 +279,7 @@ class OcmWorkflowTest(unittest.TestCase):
             "--outputDir", str(run / "OUT"),
             "--reportsDir", str(run / "REPORTS"),
             "--withQC", "false",
+            "--baseline", "ctrl",
             *args,
         ]
         result = subprocess.run(command, capture_output=True, text=True, cwd=run, env={**os.environ, **(env or {})})

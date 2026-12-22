@@ -135,7 +135,10 @@ SAMTOOLS_STUB = """#!/bin/bash
 case "$1" in
     view)
         shift
-        if [ "$1" = "-h" ]; then shift; fi
+        while [ "${1#-}" != "$1" ]; do
+            if [ "$1" = "-@" ]; then shift; fi
+            shift
+        done
         cat "$1"
         ;;
     index)

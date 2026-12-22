@@ -92,6 +92,17 @@ cache_name() {
 mkdir -p "$cache_dir"
 status=0
 for image in "${images[@]}"; do
+    # a local image file is used as it is by Nextflow, nothing to pull
+    if [[ "$image" == /* || -f "$image" ]]; then
+        if [[ $list_only -eq 1 ]]; then
+            state="missing"
+            [[ -e "$image" ]] && state="local"
+            printf '%s\t%s\t%s\n' "$state" "$image" "$image"
+        else
+            echo "local image file, not pulled: $image"
+        fi
+        continue
+    fi
     target="$cache_dir/$(cache_name "$image")"
     if [[ $list_only -eq 1 ]]; then
         state="missing"

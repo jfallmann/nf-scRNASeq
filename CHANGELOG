@@ -1,3 +1,4 @@
+2026-12-22      Site configs take command-line and internal param names (conf/param-aliases.config), no undefined-param warnings at startup, multithreaded compression of the STAR outputs, no public Cell Ranger image
 2026-12-22      Relative --globalConfig paths resolve against the launch directory, --index may end with a slash, nextflow/scripts/pull_apptainer_images.sh pre-pulls the Apptainer images
 2026-12-22      Added the 10x GEM-X 3' v4 (10Xv4) and On-Chip Multiplexing (10Xv4OCM) chemistries; Cell Ranger 11 is the default (--cellranger_container, --cellranger_path)
 2023-03-10      Added the python and R scripts

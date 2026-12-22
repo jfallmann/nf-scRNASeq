@@ -165,9 +165,12 @@ preset.
 ## Cell Ranger versions
 
 `Cellranger_idx`, `runCellrangerCount` and `runCellrangerMultiOcm` run in the image of
-`--cellranger_container`, by default `ghcr.io/obenauflab/cellranger:11.0.0` (Cell Ranger 11.0.0
-installed under `/opt/cellranger-11.0.0` and on `PATH`; images that install Cell Ranger under a
-directory a cluster bind mounts over do not work under Apptainer there). With Apptainer,
+`--cellranger_container`. The pipeline does not distribute Cell Ranger and there is no public
+image: whether 10x's licence allows redistributing the binaries is not verified. Bring your own
+image built from the Cell Ranger tarball you downloaded from 10x, with Cell Ranger installed outside
+directories a cluster bind mounts over (e.g. `/opt/cellranger-11.0.0`, not `/software`, which CBE
+mounts over the image's copy) and on `PATH`. The default `ghcr.io/obenauflab/cellranger:11.0.0`
+only names such an image and is not published. With Apptainer,
 `--cellranger_container` can also be a local image file (`/path/to/cellranger.sif`).
 Alternatively `--cellranger_path` points at a Cell Ranger installation on the file system (its
 directory, e.g. `/path/to/cellranger-11.0.0`, or the `cellranger` executable in it): the three
@@ -233,11 +236,10 @@ not exist yet is built there from `--reference` and `--annotation`.
 - `--globalConfig <file>` (or the environment variable `NXF_GLOBAL_CONFIG`) includes a site
   config, e.g. executor, queue or bind mounts. A relative path is resolved against the launch
   directory. It is included after the pipeline's own configs, so its settings and `params` take
-  precedence over the defaults (command-line parameters still win). Use the internal names of
-  `default-params.config` there: for the PIPseq and Cell Ranger settings (`pipseq_*`,
-  `cellranger_container`, `cellranger_path`, `cellranger_multi_gex`) the defaults file derives the
-  internal camelCase name from the command-line name, so in a site config only the camelCase name
-  (e.g. `params.cellrangerContainer`) takes effect.
+  precedence over the defaults (command-line parameters still win). Both the command-line names and
+  the internal names of `default-params.config` work there (`params.cellranger_container` or
+  `params.cellrangerContainer`): `nextflow/conf/param-aliases.config`, included after the site
+  config, maps the command-line names of the settings the configs read themselves.
 - `-profile cbe` (`nextflow/conf/cbe.config`) submits the tasks to Slurm and runs them with
   Apptainer, `--cbe_account` sets a Slurm account. Images are cached in `--cbe_container_cache`,
   by default `$NXF_APPTAINER_CACHEDIR`, else `$SCRATCHDIR/nfscrnaseq-apptainer`.
@@ -358,8 +360,10 @@ infix instead of `nf-scRNASeq`.
 DE is computed on replicate-level pseudobulk counts (DESeq2), one contrast per non-baseline
 condition against `--baseline`. A contrast is skipped, not fabricated, when the baseline condition
 is absent, when only one condition is present, or when a condition has fewer than two replicates;
-each skip is recorded with its reason in `DE/GENES/allSamples_nf-scRNASeq_DE_skipped.tsv`. No
-cluster-level DE is produced.
+each skip is recorded with its reason in `DE/GENES/allSamples_nf-scRNASeq_DE_skipped.tsv`. A
+`--baseline` that is none of the samplesheet conditions (compared as the DE step does, `-` and `_`
+count as the same) is also reported as a warning at the start of the run. No cluster-level DE is
+produced.
 
 ## Containers
 

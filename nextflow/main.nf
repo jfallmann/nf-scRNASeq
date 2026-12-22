@@ -91,6 +91,12 @@ def resolvePipspeakConfig(value){
     return [configFile, names, lists]
 }
 
+// normalize_analysis_name of docker/scripts/R/singlecell_utils.R: how the DE steps compare
+// condition names
+def analysisName(value){
+    return value.toString().replaceAll(/[-_]/, '.').replaceAll(/\.([0-9]+)/, '_$1')
+}
+
 def objectFlag(value, name) {
     def text = value?.toString()?.toLowerCase()
     if (!(text in ['true', 'false'])) {
@@ -165,7 +171,6 @@ params.hvgcutoff = params.hvg_cutoff ?: params.hvgCutoff
 params.pvalcutoff = params.pval_cutoff ?: params.pvalCutoff
 params.lfccutoff = params.lfc_cutoff ?: params.lfcCutoff
 params.refName = params.baseline ?: 'Day0'
-params.rContainer = params.r_container ?: 'ghcr.io/obenauflab/catchseq:latest'
 params.output_seurat = objectFlag(params.containsKey('output_seurat') && params.output_seurat != null ? params.output_seurat : true, 'output_seurat')
 params.output_sce = objectFlag(params.containsKey('output_sce') && params.output_sce != null ? params.output_sce : false, 'output_sce')
 params.output_anndata = objectFlag(params.containsKey('output_anndata') && params.output_anndata != null ? params.output_anndata : false, 'output_anndata')
@@ -912,7 +917,9 @@ process star_mapping{
     gb = of.replaceAll(/\Q.Aligned.sortedByCoord.out.bam\E/,"_mapped.bam")
 
     """
-    STAR ${starparams} --runThreadN ${task.cpus} --genomeDir ${idxdir} --readFilesCommand zcat --readFilesIn <(cat ${read1}) <(cat ${read2}) --outFileNamePrefix ${sampleName}. --outReadsUnmapped Fastx &&samtools view -h ${of} | gzip > ${gf} && touch ${sampleName}.Unmapped.out.mate1 ${sampleName}.Unmapped.out.mate2 && cat ${sampleName}.Unmapped.out.mate1 | paste - - - - |tr \"\\t\" \"\\n\"| gzip > ${sampleName}_R1_unmapped.fastq.gz && cat ${sampleName}.Unmapped.out.mate2| paste - - - - |tr \"\\t\" \"\\n\"| gzip > ${sampleName}_R2_unmapped.fastq.gz && mv *Log.out ${sampleName}_mapping.log
+    # multithreaded compression; gzip where bgzip is missing (native runs)
+    ZIP="gzip"; command -v bgzip > /dev/null 2>&1 && ZIP="bgzip -@ ${task.cpus}"
+    STAR ${starparams} --runThreadN ${task.cpus} --genomeDir ${idxdir} --readFilesCommand zcat --readFilesIn <(cat ${read1}) <(cat ${read2}) --outFileNamePrefix ${sampleName}. --outReadsUnmapped Fastx && samtools view -@ ${task.cpus} -h ${of} | \$ZIP > ${gf} && touch ${sampleName}.Unmapped.out.mate1 ${sampleName}.Unmapped.out.mate2 && cat ${sampleName}.Unmapped.out.mate1 | paste - - - - |tr \"\\t\" \"\\n\"| \$ZIP > ${sampleName}_R1_unmapped.fastq.gz && cat ${sampleName}.Unmapped.out.mate2| paste - - - - |tr \"\\t\" \"\\n\"| \$ZIP > ${sampleName}_R2_unmapped.fastq.gz && mv *Log.out ${sampleName}_mapping.log
 
     mv ${of} ${gb}
     samtools index ${gb}
@@ -1230,6 +1237,13 @@ workflow{
             validate_pipseq_geometry()
         }
         def pipseqConfig = pipseqLibraries ? resolvePipspeakConfig(params.pipseqConfig) : null
+
+        // The DE step tests every condition against --baseline and skips every contrast if it is
+        // none of them: say so now, not only in the skip table at the end of the run
+        def sheetConditions = file(params.libraries).splitCsv(header: true).collect { row -> row.Condition }.findAll { it }.unique()
+        if (sheetConditions.size() > 1 && !sheetConditions.any { analysisName(it) == analysisName(params.refName) }) {
+            log.warn("--baseline ${params.refName} is not one of the samplesheet conditions (${sheetConditions.join(', ')}): the DE step will skip every contrast, set --baseline to the reference condition")
+        }
 
         // 10x On-Chip Multiplexing: group the OCM samples into pools that share one GEX library.
         // Each pool is mapped once under its pool name and split into its member samples after mapping.
