@@ -117,6 +117,33 @@ def mappingPublishPath(filename, subtree){
     return "${subtree}/${lib}/${rest}"
 }
 
+// OCM inclusion lists of params.chemistries are relative to nextflow/conf unless absolute
+def ocmListFile(path){
+    def text = path.toString()
+    def list = text.startsWith('/') ? file(text) : file("${projectDir}/conf/${text}")
+    if (!list.isFile()) error "OCM inclusion list '${list}' does not exist"
+    return list
+}
+
+// Directory of the Cell Ranger installation given with --cellranger_path (the directory or the
+// cellranger executable), null without it
+def cellrangerPathDir(){
+    if (!params.cellrangerPath) return null
+    def location = file(params.cellrangerPath.toString())
+    return location.isDirectory() ? location : location.getParent()
+}
+
+// Shell line of the Cell Ranger processes that puts --cellranger_path first on PATH
+def cellrangerPathSetup(){
+    def dir = cellrangerPathDir()
+    return dir ? "export PATH=\"${dir}:\$PATH\"" : ''
+}
+
+// Inclusion lists of the members of an OCM pool, in member order
+def ocmMemberLists(pool){
+    return pool.members.collect { member -> ocmListFile(pool.lists[member.ocm]) }
+}
+
 //Params from CL
 //most params are used directly as params.<name> (see conf/default-params.config for defaults).
 //the following are aliases for CLI flags whose names differ from their internal default names.
@@ -127,7 +154,8 @@ params.runqc = params.withQC ?: params.runQC
 params.crparams = normalizeStr(params.cellranger_params ?: params.crParams)
 params.starparams = normalizeStr(params.star_params ?: params.starMappingParams)
 params.idxparams = normalizeStr(params.idx_params ?: params.idxParams)
-params.mapindex = params.index ?: params.mapIndex
+// strip trailing slashes: a directory given as '..._star/' would otherwise give '..._star/.idx' below
+params.mapindex = (params.index ?: params.mapIndex)?.toString()?.replaceAll('(?<=.)/+$', '') ?: null
 params.mapref = params.reference ?: params.mapRef
 params.mapanno = params.annotation ?: params.mapAnno
 params.markerfile = params.markers ?: params.markerFile
@@ -171,7 +199,9 @@ def helpMessage() {
                                     R1              path to the R1 read, or to a precomputed CellRanger output directory
                                     R2              path to the R2 read (if available)
                                     CellNumber      number of expected cells (NA if not available, number for soft constraint, number! for hard constraint)
-                                    Chemistry       chemistry used (e.g. 10X, DropIn, SmartSeq, PIPseq), this may not set adequate parameters for mappers automatically, make sure you check them accordingly
+                                    Chemistry       chemistry used (e.g. 10X, 10Xv3, 10Xv4, 10Xv4OCM, ScaleBio, Smart, PIPseq), this may not set adequate parameters for mappers automatically, make sure you check them accordingly
+                                    OCM             optional column, 10x On-Chip Multiplexing barcode id (OB1-OB4) for OCM chemistries (10Xv4OCM), empty or NA otherwise.
+                                                    All samples of an OCM pool list the same pooled GEX FASTQs, the pool is mapped once and split by OCM barcode.
 
             Optional arguments:
                 --outputDir             specifies the output directory (default: ${params.outputDir})
@@ -214,6 +244,9 @@ def helpMessage() {
                 --pipseq_clip3p         STAR --clip3pNbases for PIPseq libraries (default: ${params.pipseqClip3p})
                 --pipseq_container      Container image for the PIPseq preprocessing (default: ${params.pipseqContainer})
                 --r_container           Container image for the R analysis processes (default: ${params.rContainer})
+                --cellranger_container  Cell Ranger image for indexing and mapping, version detected at run time; 10x OCM pools need >= 9 (default: ${params.cellrangerContainer})
+                --cellranger_path       Cell Ranger installation on the file system (directory or cellranger executable), used without container instead of --cellranger_container (default: unset)
+                --cellranger_multi_gex  Extra [gene-expression] lines of the multi config of 10x OCM pools, ';' separated key,value pairs (default: ${params.cellrangerMultiGex})
                 --stopOnWarnings        Stop pipeline when warnings occur (default: ${params.stopOnWarnings})
                 --help                  print this help message
 
@@ -404,7 +437,7 @@ process Cellranger_idx{
     path "${IDX}", emit: idx
     path "${IDX}*", emit: idx_extra
     path "star.idx", emit: idxlink
-    path "*.out", emit: idxlog
+    path "*.out", emit: idxlog, optional: true
 
     script:
     gen =  file(genome).getName()
@@ -413,6 +446,7 @@ process Cellranger_idx{
     taskmem = task.memory.toGiga()
 
     """
+    ${cellrangerPathSetup()}
     zcat ${gen} > tmp.fa \
         && zcat ${an} > tmp_anno \
         && cellranger mkref ${params.idxparams}\
@@ -487,9 +521,19 @@ process runCellrangerCount{
 
     IFS=\${BKP}
 
+    ${cellrangerPathSetup()}
+    # Cell Ranger >= 8 requires --create-bam, the BAM is not used downstream
+    CR_VERSION=\$(cellranger --version 2>&1 | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 || true)
+    CR_MAJOR=\${CR_VERSION%%.*}
+    echo "Cell Ranger version: \${CR_VERSION:-unknown}"
+    CREATE_BAM=""
+    if [ "\${CR_MAJOR:-11}" -ge 8 ] && [[ " ${crparams} " != *--create-bam* ]]; then
+        CREATE_BAM="--create-bam false"
+    fi
+
     cellranger count \
         --disable-ui \
-        ${crparams} \
+        ${crparams} \${CREATE_BAM} \
         --jobmode local \
         --localcores ${task.cpus} \
         --localmem ${taskmem} \
@@ -501,6 +545,126 @@ process runCellrangerCount{
     mv rundir/outs ${sampleName}
     ln -fs ${sampleName}/filtered_feature_bc_matrix ${sampleName}_filtered_feature_bc_matrix
     ln -fs ${sampleName}/raw_feature_bc_matrix ${sampleName}_raw_feature_bc_matrix
+    """
+}
+
+
+process runCellrangerMultiOcm{
+
+    // Maps one pooled 10x On-Chip Multiplexing GEX library with a Cell Ranger multi config
+    // (`cellranger multi` up to 10, `cellranger count --config` from 11 on), which assigns
+    // cells to the samples by their OCM barcode (OB1-OB4).
+    cache 'lenient'
+    tag "${poolName}"
+
+    // the pooled outs and the multi config under RAWMAPPING/CellRanger/<pool>/, the per sample
+    // matrices under RAWMAPPING/CellRanger/<sample>/
+    publishDir "${params.outputDir}", mode: 'copy',
+    saveAs: {filename ->
+        if (filename.startsWith("samples/"))             "RAWMAPPING/CellRanger/${filename.substring('samples/'.length())}"
+        else if (filename.endsWith("_multi_config.csv")) "RAWMAPPING/CellRanger/${poolName}/${filename}"
+        else                                              mappingPublishPath(filename, 'RAWMAPPING/CellRanger')
+    }
+
+    input:
+        tuple val(poolName), path(r1, stageAs: 'inputs/*'), path(r2, stageAs: 'inputs/*'), path(index), val(members), path(ocmLists, stageAs: 'ocm_lists/*')
+
+    output:
+        path "${poolName}", emit: name
+        path "${poolName}_multi_config.csv", emit: config
+        tuple val(poolName), path("samples/*", type: 'dir'), emit: samples
+
+    script:
+    taskmem = task.memory.toGiga()
+    def lists = (ocmLists instanceof List) ? ocmLists : [ocmLists]
+    def gex = params.cellrangerMultiGex.toString().split(';').collect { line -> line.trim() }.findAll { line -> line }
+    if (!gex.any { line -> line.toLowerCase().startsWith('create-bam') }) {
+        gex << 'create-bam,false'
+    }
+    def samplesSection = Ocm.multiSamplesSection(members)
+    def memberLines = [members, lists].transpose().collect { member, list -> "${member.id} ${member.ocm} ${list}" }.join('\n')
+    def needRaw = params.filter ? 'false' : 'true'
+    """
+    mkdir -p tomap samples
+    ln -sf \$(readlink -f ${r1}) tomap/${poolName}_S1_L001_R1_001.fastq.gz
+    ln -sf \$(readlink -f ${r2}) tomap/${poolName}_S1_L001_R2_001.fastq.gz
+
+    cat > ${poolName}_multi_config.csv <<EOF
+[gene-expression]
+reference,\$(readlink -f ${index})
+${gex.join('\n')}
+
+[libraries]
+fastq_id,fastqs,feature_types
+${poolName},\${PWD}/tomap,Gene Expression
+
+${samplesSection}
+EOF
+
+    ${cellrangerPathSetup()}
+    CR_VERSION=\$(cellranger --version 2>&1 | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 || true)
+    CR_MAJOR=\${CR_VERSION%%.*}
+    CR_MAJOR=\${CR_MAJOR:-11}
+    echo "Cell Ranger version: \${CR_VERSION:-unknown}"
+    if [ "\${CR_MAJOR}" -lt 9 ]; then
+        echo "ERROR: 10x OCM pools need Cell Ranger >= 9, the image of --cellranger_container has \${CR_VERSION}" >&2
+        exit 1
+    fi
+    # Cell Ranger 11 replaced `cellranger multi` by `cellranger count --config` with the same config
+    if [ "\${CR_MAJOR}" -ge 11 ]; then
+        CR_COMMAND="count --config"
+    else
+        CR_COMMAND="multi --csv"
+    fi
+    cellranger \${CR_COMMAND} ${poolName}_multi_config.csv \
+        --disable-ui \
+        --jobmode local \
+        --localcores ${task.cpus} \
+        --localmem ${taskmem} \
+        --id ${poolName}
+
+    mv ${poolName} rundir
+    mv rundir/outs ${poolName}
+
+    # Collect the per sample outputs (Cell Ranger >= 10: per_sample_outs/<id>/, 9: per_sample_outs/<id>/count/)
+    while read -r ID OCM LIST; do
+        BASE=${poolName}/per_sample_outs/\${ID}
+        if [ -d \${BASE}/count/sample_filtered_feature_bc_matrix ]; then BASE=\${BASE}/count; fi
+        if [ ! -d \${BASE}/sample_filtered_feature_bc_matrix ]; then
+            echo "ERROR: Cell Ranger wrote no sample_filtered_feature_bc_matrix for \${ID} under ${poolName}/per_sample_outs" >&2
+            exit 1
+        fi
+        mkdir -p samples/\${ID}
+        cp -rL \${BASE}/sample_filtered_feature_bc_matrix samples/\${ID}/\${ID}_filtered_feature_bc_matrix
+        if [ -d \${BASE}/sample_raw_feature_bc_matrix ]; then
+            cp -rL \${BASE}/sample_raw_feature_bc_matrix samples/\${ID}/\${ID}_raw_feature_bc_matrix
+        elif [ "${needRaw}" = "true" ]; then
+            echo "ERROR: Cell Ranger wrote no sample_raw_feature_bc_matrix for \${ID}, it is needed with --filter false" >&2
+            exit 1
+        fi
+        if [ -d \${BASE}/analysis ]; then cp -rL \${BASE}/analysis samples/\${ID}/analysis; fi
+        for EXTRA in metrics_summary.csv web_summary.html; do
+            if [ -f ${poolName}/per_sample_outs/\${ID}/\${EXTRA} ]; then cp -L ${poolName}/per_sample_outs/\${ID}/\${EXTRA} samples/\${ID}/; fi
+        done
+
+        # Check that the reported cell barcodes belong to the inclusion list of the sample's OCM
+        # barcode. Only the matrices are used downstream, so barcodes reported in another (e.g.
+        # translated) form only warn: they no longer match the sequenced barcodes, which matters
+        # when the cells are matched to other libraries of the same GEM well by barcode.
+        zcat -f \${LIST} | awk -v id="\${ID}" -v ocm="\${OCM}" '
+            NR == FNR { wl[\$1] = 1; next }
+            { bc = \$1; sub(/-[0-9]+\$/, "", bc); n++; if (bc in wl) m++ }
+            END {
+                if (n == 0) { print "WARNING: " id " (" ocm ") has no cells" > "/dev/stderr"; exit 0 }
+                frac = m / n
+                printf "%s (%s): %d of %d cell barcodes in the %s inclusion list\\n", id, ocm, m, n, ocm > "/dev/stderr"
+                if (frac < 0.95) {
+                    print "WARNING: the cell barcodes cellranger reported for " id " are not in the " ocm " inclusion list, they are not the sequenced barcodes" > "/dev/stderr"
+                }
+            }' - <(zcat -f samples/\${ID}/\${ID}_filtered_feature_bc_matrix/barcodes.tsv.gz)
+    done <<MEMBERS
+${memberLines}
+MEMBERS
     """
 }
 
@@ -569,6 +733,68 @@ process star_idx{
     taskmem      = task.memory ? "--limitGenomeGenerateRAM ${task.memory.toBytes() - 100000000}" : ''
     """
     zcat ${gen} > tmp.fa && zcat ${an} > tmp_anno && mkdir -p ${IDX} && STAR ${params.idxparams} --runThreadN ${task.cpus} --runMode genomeGenerate --outTmpDir STARTMP --genomeDir ${IDX} --genomeFastaFiles tmp.fa --sjdbGTFfile tmp_anno ${taskmem} && mv -f ${IDX}/*.out ${IDX}.Log.out && ln -s ${IDX} ${IDX}.idx
+    """
+}
+
+process prepareOcmWhitelist{
+
+    // STARsolo whitelist of a 10x On-Chip Multiplexing chemistry: the union of the
+    // inclusion lists of all its OCM barcodes.
+    cache 'lenient'
+    tag "${chemistry}"
+
+    input:
+    tuple val(chemistry), path(lists, stageAs: 'lists/*')
+
+    output:
+    tuple val(chemistry), path("${chemistry}_ocm_whitelist.txt"), emit: whitelist
+
+    script:
+    def files = ((lists instanceof List) ? lists : [lists]).collect { list -> "${list}" }.join(' ')
+    """
+    for LIST in ${files}; do
+        zcat -f \${LIST}
+    done | awk 'NF > 0 { print \$1 }' > ${chemistry}_ocm_whitelist.txt
+    if [ ! -s ${chemistry}_ocm_whitelist.txt ]; then
+        echo "ERROR: the OCM inclusion lists of ${chemistry} are empty" >&2
+        exit 1
+    fi
+    """
+}
+
+process splitOcmPool{
+
+    // Splits the STARsolo matrices of a pooled 10x On-Chip Multiplexing GEX library into one
+    // matrix per sample by the OCM barcode inclusion lists.
+    cache 'lenient'
+    tag "${poolName}"
+
+    // the per sample matrices under RAWMAPPING/STAR/<sample>/, the split summary next to the pooled
+    // STARsolo output under RAWMAPPING/STAR/<pool>/
+    publishDir "${params.outputDir}", mode: 'copy',
+    saveAs: {filename ->
+        if (filename.startsWith("samples/"))    "RAWMAPPING/STAR/${filename.substring('samples/'.length())}"
+        else                                     "RAWMAPPING/STAR/${poolName}/${file(filename).getName()}"
+    }
+
+    input:
+    tuple val(poolName), path(filtered, stageAs: 'pool/filtered'), path(raw, stageAs: 'pool/raw'), val(members), path(ocmLists, stageAs: 'ocm_lists/*')
+    path(splitter)
+
+    output:
+    tuple val(poolName), path("samples/*", type: 'dir'), emit: samples
+    path("${poolName}_ocm_split.tsv"), emit: summary
+
+    script:
+    def lists = (ocmLists instanceof List) ? ocmLists : [ocmLists]
+    def memberArgs = [members, lists].transpose().collect { member, list -> "--member ${member.id} ${member.ocm} ${list}" }.join(' ')
+    """
+    python3 ${splitter} \
+        --raw pool/raw \
+        --filtered pool/filtered \
+        ${memberArgs} \
+        --outdir samples \
+        --summary ${poolName}_ocm_split.tsv
     """
 }
 
@@ -939,6 +1165,9 @@ workflow{
  |   pipseq_clip3p           : ${params.pipseqClip3p}
  |   pipseq_container        : ${params.pipseqContainer}
  |   r_container             : ${params.rContainer}
+ |   cellranger_container    : ${params.cellrangerContainer}
+ |   cellranger_path         : ${params.cellrangerPath}
+ |   cellranger_multi_gex    : ${params.cellrangerMultiGex}
  |   stopOnWarnings          : ${params.stopOnWarnings}
  |
  ======================================================================
@@ -1001,6 +1230,30 @@ workflow{
             validate_pipseq_geometry()
         }
         def pipseqConfig = pipseqLibraries ? resolvePipspeakConfig(params.pipseqConfig) : null
+
+        // 10x On-Chip Multiplexing: group the OCM samples into pools that share one GEX library.
+        // Each pool is mapped once under its pool name and split into its member samples after mapping.
+        def ocmPlan
+        try {
+            ocmPlan = Ocm.plan(file(params.libraries).splitCsv(header: true), params)
+            if (ocmPlan.pools && params.mapperbin == 'CellRanger') {
+                Ocm.checkCellrangerIds(ocmPlan)
+            }
+        } catch (IllegalArgumentException failure) {
+            error("Samplesheet: ${failure.message}")
+        }
+        def ocmPools = ocmPlan.pools
+        def ocmSampleToPool = ocmPlan.sampleToPool
+        ocmPools.each { name, pool ->
+            log.info("OCM pool ${name} (${pool.chemistry}): " + pool.members.collect { member -> "${member.id}=${member.ocm}" }.join(', '))
+        }
+        if (params.cellrangerPath && params.mapperbin == 'CellRanger') {
+            def cellranger = cellrangerPathDir()?.resolve('cellranger')
+            if (cellranger == null || !cellranger.isFile()) {
+                error("--cellranger_path ${params.cellrangerPath}: no cellranger executable found in ${cellrangerPathDir()}")
+            }
+            log.info("Cell Ranger from ${cellranger}, without container")
+        }
 
         /**********************************************************
                 STEP 0: Prepare Input and Indices and run QC
@@ -1076,7 +1329,10 @@ workflow{
                 if (params.mapperbin == 'CellRanger'){
                     Ch_mapping_idx = Channel.fromPath(params.mapindex)
                 }else if (params.mapperbin == 'STAR'){
-                    Ch_mapping_idx = Channel.fromPath(params.mapindex+".idx")
+                    // star_idx leaves an <index>.idx link next to the index it builds; an index built
+                    // outside the pipeline has none, use the directory itself then
+                    def idxLink = file(params.mapindex + ".idx")
+                    Ch_mapping_idx = Channel.fromPath(idxLink.exists() ? idxLink.toString() : params.mapindex)
                 }
             }
         } else {
@@ -1096,7 +1352,20 @@ workflow{
             Ch_whitelist = create_dummy_whitelist.out.dummy
         }
 
-        Ch_map_input = Ch_csv_GEX_split.raw.map { row -> tuple(row.SampleName.replaceAll("_","-")+'_'+row.Condition.replaceAll("_","-")+'_'+row.Replicate.replaceAll("_","-"), file(row.R1), file(row.R2), row.CellNumber, row.Chemistry ) }.groupTuple(by: 0)
+        // OCM samples are mapped as their pool: only the rows of the pool's lead sample are kept
+        // (all members list the same pooled FASTQs), named after the pool and with the summed
+        // expected cell number of all members.
+        Ch_map_input = Ch_csv_GEX_split.raw
+            .filter { row ->
+                def pool = ocmSampleToPool[Ocm.sampleId(row)]
+                pool == null || ocmPools[pool].lead == Ocm.sampleId(row)
+            }
+            .map { row ->
+                def id = Ocm.sampleId(row)
+                def pool = ocmSampleToPool[id]
+                pool ? tuple(pool, file(row.R1), file(row.R2), ocmPools[pool].cellNumber, row.Chemistry) : tuple(id, file(row.R1), file(row.R2), row.CellNumber, row.Chemistry)
+            }
+            .groupTuple(by: 0)
         
         if (params.mapperbin == 'CellRanger'){
             Ch_map_precomputed = Ch_csv_GEX_split.precomputed.map { row -> tuple(row.SampleName.replaceAll("_","-")+'_'+row.Condition.replaceAll("_","-")+'_'+row.Replicate.replaceAll("_","-"), file(row.R1)) }.groupTuple(by: 0)            
@@ -1114,29 +1383,76 @@ workflow{
 
         concat_lanes(Ch_map_input)
 
+        // OCM pools take a separate route through mapping and are split into their samples afterwards
+        Ch_lanes = concat_lanes.out.branch { lanes ->
+            ocm: ocmPools.containsKey(lanes[0])
+            plain: true
+        }
+
         /**********************************************************
                 STEP 1: Count Reads
         ***********************************************************/
 
+        // Per sample (never per OCM pool) feature matrices of the mapper
+        def useFiltered = flagOn(params.filter, false)
         if (params.mapperbin == 'CellRanger'){
-            runCellrangerCount(concat_lanes.out.combine( Ch_mapping_idx ))
+            runCellrangerCount(Ch_lanes.plain.combine( Ch_mapping_idx ))
             useCellrangerData(Ch_map_precomputed)
-            if (flagOn(params.filter, false)){
-                Ch_cell_data = runCellrangerCount.out.cell_data_filtered.mix(useCellrangerData.out.cell_data_from_precomputed_filtered)
+
+            runCellrangerMultiOcm(Ch_lanes.ocm.combine( Ch_mapping_idx ).map { poolName, r1, r2, cells, chem, idx ->
+                tuple(poolName, r1, r2, idx, ocmPools[poolName].members, ocmMemberLists(ocmPools[poolName]))
+            })
+            Ch_ocm_samples = runCellrangerMultiOcm.out.samples.flatMap { poolName, dirs ->
+                ((dirs instanceof List) ? dirs : [dirs]).collect { dir -> tuple(dir.getName(), dir) }
+            }
+
+            if (useFiltered){
+                Ch_cell_data = runCellrangerCount.out.cell_data_filtered
+                    .mix(useCellrangerData.out.cell_data_from_precomputed_filtered)
+                    .mix(Ch_ocm_samples.map { id, dir -> tuple(id, dir.resolve("${id}_filtered_feature_bc_matrix")) })
             } else {
-                Ch_cell_data = runCellrangerCount.out.cell_data_raw.mix(useCellrangerData.out.cell_data_from_precomputed_raw)
+                Ch_cell_data = runCellrangerCount.out.cell_data_raw
+                    .mix(useCellrangerData.out.cell_data_from_precomputed_raw)
+                    .mix(Ch_ocm_samples.map { id, dir -> tuple(id, dir.resolve("${id}_raw_feature_bc_matrix")) })
             }
         }else if (params.mapperbin == 'STAR'){
-            Ch_star_input = concat_lanes.out.combine( Ch_mapping_idx ).combine( Ch_whitelist ).map { it ->
+            // OCM pools are mapped against the union of the inclusion lists of their chemistry
+            def ocmChemistries = ocmPools.values().collect { pool -> pool.chemistry }.unique()
+            prepareOcmWhitelist(Channel.fromList(ocmChemistries.collect { chem ->
+                tuple(chem, Chemistry.resolve(chem, params).ocm.values().collect { list -> ocmListFile(list) })
+            }))
+
+            Ch_star_plain = Ch_lanes.plain.combine( Ch_mapping_idx ).combine( Ch_whitelist )
+            Ch_star_ocm = Ch_lanes.ocm
+                .map { poolName, r1, r2, cells, chem -> tuple(ocmPools[poolName].chemistry, poolName, r1, r2, cells, chem) }
+                .combine(prepareOcmWhitelist.out.whitelist, by: 0)
+                .combine(Ch_mapping_idx)
+                .map { ocmChem, poolName, r1, r2, cells, chem, whitelist, idx -> [poolName, r1, r2, cells, chem, idx, whitelist] }
+
+            Ch_star_input = Ch_star_plain.mix(Ch_star_ocm).map { it ->
                 def chem = it[4].unique()[0]
                 def clip = (params.pipseqClip3p != null) ? params.pipseqClip3p.toString().toInteger() : 0
                 it + [[starparams: params.starparams, starparamsScale: params.starMappingParamsScale, chemArgs: Chemistry.starArgs(Chemistry.resolve(chem, params)), clip3p: clip]]
             }
             star_mapping(Ch_star_input)
-            if (flagOn(params.filter, false)){
-                Ch_cell_data = star_mapping.out.cell_data_filtered                
+
+            splitOcmPool(
+                star_mapping.out.cell_data_filtered.join(star_mapping.out.cell_data_raw, by: 0)
+                    .filter { poolName, filtered, raw -> ocmPools.containsKey(poolName) }
+                    .map { poolName, filtered, raw -> tuple(poolName, filtered, raw, ocmPools[poolName].members, ocmMemberLists(ocmPools[poolName])) },
+                Channel.value(file(params.scriptDirPy + 'splitOcmMatrix.py', checkIfExists: true))
+            )
+            Ch_ocm_samples = splitOcmPool.out.samples.flatMap { poolName, dirs ->
+                ((dirs instanceof List) ? dirs : [dirs]).collect { dir -> tuple(dir.getName(), dir) }
+            }
+
+            def notPool = { entry -> !ocmPools.containsKey(entry[0]) }
+            if (useFiltered){
+                Ch_cell_data = star_mapping.out.cell_data_filtered.filter(notPool)
+                    .mix(Ch_ocm_samples.map { id, dir -> tuple(id, dir.resolve("${id}_filtered_feature_bc_matrix")) })
             } else {
-                Ch_cell_data = star_mapping.out.cell_data_raw
+                Ch_cell_data = star_mapping.out.cell_data_raw.filter(notPool)
+                    .mix(Ch_ocm_samples.map { id, dir -> tuple(id, dir.resolve("${id}_raw_feature_bc_matrix")) })
             }
         }
     

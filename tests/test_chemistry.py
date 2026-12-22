@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+import gzip
+import json
 import os
 import shutil
 import subprocess
@@ -64,6 +66,18 @@ EXPECTED = {
         "star": TENX_OPTIONS,
         "extraction": "--bcStart 0 --bcLength 16 --umiStart 16 --umiLength 12",
     },
+    "10Xv4": {
+        "mode": "CB_UMI_Simple",
+        "geometry": "cbStart=1;cbLen=16;umiStart=17;umiLen=12",
+        "star": TENX_OPTIONS,
+        "extraction": "--bcStart 0 --bcLength 16 --umiStart 16 --umiLength 12",
+    },
+    "10Xv4OCM": {
+        "mode": "CB_UMI_Simple",
+        "geometry": "cbStart=1;cbLen=16;umiStart=17;umiLen=12",
+        "star": TENX_OPTIONS,
+        "extraction": "--bcStart 0 --bcLength 16 --umiStart 16 --umiLength 12",
+    },
     "Droplet": {
         "mode": "CB_UMI_Simple",
         "geometry": "cbStart=1;cbLen=16;umiStart=17;umiLen=10",
@@ -107,13 +121,14 @@ printf 'stub\\n' > "${prefix}Log.final.out"
 printf 'stub\\n' > "${prefix}SJ.out.tab"
 : > "${prefix}Unmapped.out.mate1"
 : > "${prefix}Unmapped.out.mate2"
-mkdir -p "${prefix}Solo.out/${features}/filtered" "${prefix}Solo.out/${features}/raw"
-printf 'b1\\n' > "${prefix}Solo.out/${features}/filtered/barcodes.tsv"
-printf 'f1\\n' > "${prefix}Solo.out/${features}/filtered/features.tsv"
-printf 'm\\n' > "${prefix}Solo.out/${features}/filtered/matrix.mtx"
-printf 'b1\\n' > "${prefix}Solo.out/${features}/raw/barcodes.tsv"
-printf 'f1\\n' > "${prefix}Solo.out/${features}/raw/features.tsv"
-printf 'm\\n' > "${prefix}Solo.out/${features}/raw/matrix.mtx"
+for feature in "${features}" GeneFull; do
+    for kind in filtered raw; do
+        mkdir -p "${prefix}Solo.out/${feature}/${kind}"
+        printf 'b1\\n' > "${prefix}Solo.out/${feature}/${kind}/barcodes.tsv"
+        printf 'f1\\n' > "${prefix}Solo.out/${feature}/${kind}/features.tsv"
+        printf 'm\\n' > "${prefix}Solo.out/${feature}/${kind}/matrix.mtx"
+    done
+done
 """
 
 SAMTOOLS_STUB = """#!/bin/bash
@@ -164,11 +179,63 @@ PIPSEQ_CUTADAPT = (
 PROCESS_HARNESS = """include { star_mapping } from '__MAIN__'
 
 workflow {
+    def cfg = [starparams: params.starMappingParams, starparamsScale: params.starMappingParamsScale,
+               chemArgs: Chemistry.starArgs(Chemistry.resolve(params.chemistry, params)), clip3p: 0]
+    def wl = params.wl ? file(params.wl) : []
     star_mapping(Channel.of(
-        tuple('S1', file(params.r1), file(params.r2), ['NA'], [params.chemistry], file(params.idx), [])
+        tuple('S1', file(params.r1), file(params.r2), [params.cells_expected ?: 'NA'], [params.chemistry], file(params.idx), wl, cfg)
     ))
 }
 """
+
+OCM_LISTS_HARNESS = """include { star_mapping } from '__MAIN__'
+
+workflow {
+    def lines = []
+    params.names.split(',').each { name ->
+        def resolved = Chemistry.resolve(name, params)
+        def lists = Chemistry.isOcm(resolved) ? resolved.ocm.collect { id, path -> "${id}=${path}" }.join(';') : 'none'
+        lines << [resolved.name, lists].join('\\t')
+    }
+    file(params.dump).text = lines.join('\\n') + '\\n'
+}
+"""
+
+OCM_PLAN_HARNESS = """include { star_mapping } from '__MAIN__'
+
+workflow {
+    def rows = file(params.sheet).splitCsv(header: true)
+    def out
+    try {
+        def plan = Ocm.plan(rows, params)
+        if (params.cellranger_ids) {
+            Ocm.checkCellrangerIds(plan)
+        }
+        out = groovy.json.JsonOutput.toJson([
+            pools: plan.pools.collectEntries { name, pool ->
+                [name, [chemistry: pool.chemistry, lead: pool.lead, cellNumber: pool.cellNumber,
+                        members: pool.members, samples: Ocm.multiSamplesSection(pool.members)]]
+            },
+            sampleToPool: plan.sampleToPool
+        ])
+    } catch (IllegalArgumentException failure) {
+        out = groovy.json.JsonOutput.toJson([error: failure.message])
+    }
+    file(params.dump).text = out
+}
+"""
+
+OCM_SHEET_HEADER = "SampleName,Condition,Replicate,Lane,LibraryType,R1,R2,CellNumber,Chemistry,OCM"
+OCM_SHEET = [
+    "B,trt,1,1,GEX,/d/Pool1_S1_L001_R1_001.fastq.gz,/d/Pool1_S1_L001_R2_001.fastq.gz,4000,10Xv4OCM,OB2",
+    "B,trt,1,2,GEX,/d/Pool1_S1_L002_R1_001.fastq.gz,/d/Pool1_S1_L002_R2_001.fastq.gz,4000,10Xv4OCM,OB2",
+    "A_x,ctrl,1,2,GEX,/d/Pool1_S1_L002_R1_001.fastq.gz,/d/Pool1_S1_L002_R2_001.fastq.gz,5000!,10Xv4OCM,ob1",
+    "A_x,ctrl,1,1,GEX,/d/Pool1_S1_L001_R1_001.fastq.gz,/d/Pool1_S1_L001_R2_001.fastq.gz,5000!,10Xv4OCM,ob1",
+    "C,trt,2,1,GEX,/d/Pool1_S1_L001_R1_001.fastq.gz,/d/Pool1_S1_L001_R2_001.fastq.gz,NA,10Xv4OCM,OB4",
+    "C,trt,2,2,GEX,/d/Pool1_S1_L002_R1_001.fastq.gz,/d/Pool1_S1_L002_R2_001.fastq.gz,NA,10Xv4OCM,OB4",
+    "D,ctrl,1,1,GEX,/e/Pool2_R1.fastq.gz,/e/Pool2_R2.fastq.gz,3000,10Xv4OCM,OB1",
+    "E,ctrl,1,1,GEX,/d/e_R1.fastq.gz,/d/e_R2.fastq.gz,NA,10Xv3,NA",
+]
 
 
 class ChemistryTestCase(unittest.TestCase):
@@ -457,6 +524,134 @@ class ResolverTest(ChemistryTestCase):
         self.assertTrue(rows["Smart"]["extraction"].startswith("ERROR: "))
         self.assertIn("no barcode/UMI geometry", rows["Smart"]["extraction"])
 
+    def test_v4_aliases(self):
+        rows = self.resolved(["10xv4", "10xv4ocm"])
+        self.assertEqual(rows["10Xv4"], EXPECTED["10Xv4"])
+        self.assertEqual(rows["10Xv4OCM"], EXPECTED["10Xv4OCM"])
+
+    def test_unknown_ocm_name_does_not_fall_back_to_10x(self):
+        harness = self.write_harness("dump.nf", DUMP_HARNESS)
+        result = self.run_nextflow(harness, "--names", "10X-v4-OCM", "--dump", self.root / "dump.tsv")
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("unknown chemistry '10X-v4-OCM'", output)
+
+    def test_ocm_lists_resolved_and_shipped(self):
+        harness = self.write_harness("ocm.nf", OCM_LISTS_HARNESS)
+        dump = self.root / "ocm.tsv"
+        result = self.run_nextflow(harness, "--names", "10Xv4OCM,10Xv4,10X", "--dump", dump)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = dict(line.split("\t") for line in dump.read_text().splitlines())
+        self.assertEqual(rows["10Xv4"], "none")
+        self.assertEqual(rows["10X"], "none")
+        lists = dict(item.split("=") for item in rows["10Xv4OCM"].split(";"))
+        self.assertEqual(sorted(lists), ["OB1", "OB2", "OB3", "OB4"])
+        for ocm, relative in lists.items():
+            path = REPO / "nextflow" / "conf" / relative
+            self.assertTrue(path.is_file(), path)
+            with gzip.open(path, "rt") as handle:
+                first = handle.readline().strip()
+            self.assertEqual(len(first), 16, path)
+
+    def test_invalid_ocm_map_rejected(self):
+        config = self.root / "badocm.config"
+        config.write_text("params { chemistries { '10Xv4OCM' { ocm = [CMO301: 'x.txt'] } } }\n")
+        harness = self.write_harness("ocm.nf", OCM_LISTS_HARNESS)
+        result = self.run_nextflow(harness, "--names", "10Xv4OCM", "--dump", self.root / "o.tsv", config=config)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid OCM barcode id 'CMO301'", result.stdout + result.stderr)
+
+
+class OcmPlanTest(ChemistryTestCase):
+    def plan(self, rows, *args):
+        sheet = self.root / "sheet.csv"
+        sheet.write_text("\n".join([OCM_SHEET_HEADER] + rows) + "\n")
+        harness = self.write_harness("plan.nf", OCM_PLAN_HARNESS)
+        dump = self.root / "plan.json"
+        result = self.run_nextflow(harness, "--sheet", sheet, "--dump", dump, *args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(dump.read_text())
+
+    def test_pools_grouped_by_gex_files(self):
+        plan = self.plan(OCM_SHEET)
+        self.assertEqual(list(plan["pools"]), ["OCMpool-Pool1", "OCMpool-Pool2"])
+        pool = plan["pools"]["OCMpool-Pool1"]
+        self.assertEqual(pool["chemistry"], "10Xv4OCM")
+        self.assertEqual(pool["lead"], "A-x_ctrl_1")
+        self.assertEqual(
+            [(m["id"], m["ocm"]) for m in pool["members"]],
+            [("A-x_ctrl_1", "OB1"), ("B_trt_1", "OB2"), ("C_trt_2", "OB4")],
+        )
+        self.assertEqual(pool["cellNumber"], "NA")
+        self.assertEqual(plan["pools"]["OCMpool-Pool2"]["cellNumber"], "3000")
+        self.assertEqual(
+            plan["sampleToPool"],
+            {
+                "A-x_ctrl_1": "OCMpool-Pool1",
+                "B_trt_1": "OCMpool-Pool1",
+                "C_trt_2": "OCMpool-Pool1",
+                "D_ctrl_1": "OCMpool-Pool2",
+            },
+        )
+
+    def test_multi_samples_section(self):
+        plan = self.plan(OCM_SHEET)
+        self.assertEqual(
+            plan["pools"]["OCMpool-Pool1"]["samples"].splitlines(),
+            [
+                "[samples]",
+                "sample_id,ocm_barcode_ids,expect_cells,force_cells",
+                "A-x_ctrl_1,OB1,,5000",
+                "B_trt_1,OB2,4000,",
+                "C_trt_2,OB4,,",
+            ],
+        )
+        self.assertEqual(
+            plan["pools"]["OCMpool-Pool2"]["samples"].splitlines(),
+            ["[samples]", "sample_id,ocm_barcode_ids,expect_cells", "D_ctrl_1,OB1,3000"],
+        )
+
+    def test_pool_total_cells(self):
+        rows = [r.replace(",NA,10Xv4OCM,OB4", ",1000,10Xv4OCM,OB4") for r in OCM_SHEET]
+        plan = self.plan(rows)
+        self.assertEqual(plan["pools"]["OCMpool-Pool1"]["cellNumber"], "10000")
+
+    def test_pool_name_collision_gets_suffix(self):
+        rows = OCM_SHEET[:-1] + ["D,ctrl,1,1,GEX,/e/Pool1_R1.fastq.gz,/e/Pool1_R2.fastq.gz,3000,10Xv4OCM,OB1"]
+        rows = [r for r in rows if "Pool2" not in r]
+        plan = self.plan(rows)
+        self.assertEqual(list(plan["pools"]), ["OCMpool-Pool1", "OCMpool-Pool1-2"])
+
+    def test_undefined_ocm_barcode_rejected(self):
+        rows = [r.replace(",OB4", ",OB5") for r in OCM_SHEET]
+        self.assertIn("OCM barcode OB5 is not defined", self.plan(rows)["error"])
+
+    def test_duplicate_ocm_barcode_rejected(self):
+        rows = [r.replace(",OB4", ",OB2") for r in OCM_SHEET]
+        self.assertIn("share OCM barcode OB2", self.plan(rows)["error"])
+
+    def test_ocm_barcode_on_plain_chemistry_rejected(self):
+        rows = OCM_SHEET + ["F,ctrl,1,1,GEX,/d/f_R1.fastq.gz,/d/f_R2.fastq.gz,NA,10Xv3,OB1"]
+        self.assertIn("is not an OCM chemistry", self.plan(rows)["error"])
+
+    def test_missing_ocm_barcode_rejected(self):
+        rows = OCM_SHEET + ["F,ctrl,1,1,GEX,/d/f_R1.fastq.gz,/d/f_R2.fastq.gz,NA,10Xv4OCM,"]
+        self.assertIn("has no OCM barcode id", self.plan(rows)["error"])
+
+    def test_partially_shared_files_rejected(self):
+        rows = [r for r in OCM_SHEET if not (r.startswith("C,") and "L002" in r)]
+        self.assertIn("must list the same files", self.plan(rows)["error"])
+
+    def test_cellranger_ids_checked(self):
+        rows = [r.replace("A_x,", "A.x,") for r in OCM_SHEET]
+        self.assertNotIn("error", self.plan(rows))
+        plan = self.plan(rows, "--cellranger_ids", "true")
+        self.assertIn("'A.x_ctrl_1' is not a valid Cell Ranger sample id", plan["error"])
+
+    def test_precomputed_cellranger_row_rejected(self):
+        rows = OCM_SHEET + ["F,ctrl,1,1,CellRanger,/d/precomputed,,NA,10Xv4OCM,OB3"]
+        self.assertIn("precomputed CellRanger libraries are not supported for OCM pools", self.plan(rows)["error"])
+
 
 class ProcessTest(ChemistryTestCase):
     def setUp(self):
@@ -548,6 +743,19 @@ class ProcessTest(ChemistryTestCase):
         self.assertIn("--soloCBlen 20", scripts["star"])
         self.assertIn("--soloUMIstart 21", scripts["star"])
         self.assertIn("--soloUMIlen 10", scripts["star"])
+
+    def test_ocm_pool_uses_ocm_whitelist(self):
+        whitelist = self.root / "ocm_whitelist.txt"
+        whitelist.write_text("AAAAAAAGTAAAAAAA\n")
+        scripts = self.run_processes("10Xv4OCM", "--wl", whitelist, "--cells_expected", "9000")
+        self.assertIn("--soloCBwhitelist ocm_whitelist.txt", scripts["star"])
+        self.assertIn("--soloCBlen 16", scripts["star"])
+        self.assertIn("--soloUMIlen 12", scripts["star"])
+        self.assertIn("--soloCellFilter EmptyDrops_CR 9000 0.99 10", scripts["star"])
+        self.assertIn(
+            "--readFilesIn <(cat S1_R2.fastq.gz) <(cat S1_R1.fastq.gz)",
+            scripts["star"],
+        )
 
 
 if __name__ == "__main__":

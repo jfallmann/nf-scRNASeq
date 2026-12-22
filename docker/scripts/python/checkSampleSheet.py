@@ -9,6 +9,7 @@ Provide a command line tool to validate and transform tabular samplesheets.
 import argparse
 import csv
 import logging
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -29,6 +30,10 @@ class RowChecker:
     VALID_FORMATS = (".fastq.gz",)
     VALID_LIBRARY_TYPES = ("GEX", "CellRanger")
     PIPSEQ = "PIPseq"
+    # 10x On-Chip Multiplexing: any chemistry whose name contains "OCM" needs an OCM barcode id
+    OCM_TAG = "ocm"
+    OCM_ID = re.compile(r"^OB[1-9][0-9]*$")
+    EMPTY_OCM = ("", "NA")
 
     def __init__(
         self,
@@ -41,6 +46,8 @@ class RowChecker:
         R2_col="R2",
         cellnr_col="CellNumber",
         chem_col="Chemistry",
+        ocm_col="OCM",
+        has_ocm_col=False,
         **kwargs,
     ):
         """
@@ -56,6 +63,8 @@ class RowChecker:
             R2_col (str): The name of the column that contains the second FASTQ file path (default "R2").
             cellnr_col (str): The name of the column that contains the estimated cell number (e.g. 1000, NA, 1000!, default "CellNumber").
             chem_col (str): The name of the column that contains the sequencing chemistry (e.g. 10X,ScaleBio default "Chemistry").
+            ocm_col (str): The name of the optional column that contains the 10x On-Chip Multiplexing barcode id (e.g. OB1, default "OCM").
+            has_ocm_col (bool): Whether the samplesheet has the optional OCM column.
 
         """
         super().__init__(**kwargs)
@@ -68,6 +77,8 @@ class RowChecker:
         self._R2_col = R2_col
         self._cellnr_col = cellnr_col
         self._chem_col = chem_col
+        self._ocm_col = ocm_col
+        self._has_ocm_col = has_ocm_col
         self._seen = set()
         self.modified = []
 
@@ -90,6 +101,7 @@ class RowChecker:
         self._validate_cellnr(row)
         self._validate_chemistry(row)
         self._validate_pipseq_pair(row)
+        self._validate_ocm(row)
         self._seen.add(
             (
                 row[self._sample_col],
@@ -203,6 +215,91 @@ class RowChecker:
             raise AssertionError("PIPseq libraries require a paired R2 FASTQ file.")
         self._validate_fastq_format(row[self._R1_col])
         self._validate_fastq_format(row[self._R2_col])
+
+    def _is_ocm(self, row):
+        return self.OCM_TAG in row[self._chem_col].strip().lower()
+
+    def _validate_ocm(self, row):
+        """Validate the optional OCM column (10x On-Chip Multiplexing barcode id, e.g. OB1)."""
+        value = (row.get(self._ocm_col) or "").strip() if self._has_ocm_col else ""
+        if self._is_ocm(row):
+            if not self._has_ocm_col:
+                raise AssertionError(
+                    f"Chemistry '{row[self._chem_col]}' is an On-Chip Multiplexing chemistry, "
+                    f"the samplesheet needs an {self._ocm_col} column with the OCM barcode id (e.g. OB1)."
+                )
+            if value.upper() in self.EMPTY_OCM:
+                raise AssertionError(
+                    f"Chemistry '{row[self._chem_col]}' requires an OCM barcode id (e.g. OB1) "
+                    f"in the {self._ocm_col} column."
+                )
+            value = value.upper()
+            if not self.OCM_ID.match(value):
+                raise AssertionError(
+                    f"OCM barcode id '{row[self._ocm_col]}' is not valid, use OB1, OB2, ..."
+                )
+            # Precomputed CellRanger directories are not supported for OCM pools.
+            if row[self._lib_col] == "CellRanger":
+                raise AssertionError(
+                    "Precomputed CellRanger libraries are not supported for On-Chip Multiplexing, "
+                    "list the pooled GEX FASTQs with LibraryType GEX instead."
+                )
+            self._validate_fastq_format(row[self._R1_col])
+            if len(row[self._R2_col]) <= 0:
+                raise AssertionError("OCM libraries require a paired R2 FASTQ file.")
+            self._validate_fastq_format(row[self._R2_col])
+            row[self._ocm_col] = value
+        elif self._has_ocm_col:
+            if value.upper() not in self.EMPTY_OCM:
+                raise AssertionError(
+                    f"OCM barcode id '{value}' is only allowed for OCM chemistries, "
+                    f"chemistry is '{row[self._chem_col]}' (leave the {self._ocm_col} column empty or NA)."
+                )
+
+    def validate_ocm_pools(self):
+        """
+        Check the OCM layout of the samplesheet.
+
+        Every sample keeps one OCM barcode across all its rows. The GEX libraries of an OCM pool are
+        given once per sample with the same FASTQ files, so samples whose GEX R1 files overlap must
+        list exactly the same files and must use different OCM barcodes.
+        """
+        ocm_of_sample = {}
+        gex_files = {}
+        for row in self.modified:
+            if not self._is_ocm(row):
+                continue
+            key = (row[self._sample_col], row[self._cond_col], row[self._rep_col])
+            known = ocm_of_sample.setdefault(key, row[self._ocm_col])
+            if known != row[self._ocm_col]:
+                raise AssertionError(
+                    f"Sample '{key[0]}' condition '{key[1]}' replicate '{key[2]}' "
+                    f"mixes OCM barcodes '{known}' and '{row[self._ocm_col]}'."
+                )
+            if row[self._lib_col] == "GEX":
+                gex_files.setdefault(key, set()).add(row[self._R1_col])
+
+        pool_of_file = {}
+        pools = {}
+        for key, files in gex_files.items():
+            pool = frozenset(files)
+            for fastq in files:
+                other = pool_of_file.setdefault(fastq, pool)
+                if other != pool:
+                    raise AssertionError(
+                        f"GEX FASTQ '{fastq}' is shared by OCM samples that list different sets of "
+                        "GEX FASTQ files; all samples of an OCM pool must list the same lanes/files."
+                    )
+            pools.setdefault(pool, []).append(key)
+        for members in pools.values():
+            seen = {}
+            for key in members:
+                ocm = ocm_of_sample[key]
+                if ocm in seen:
+                    raise AssertionError(
+                        f"Samples '{seen[ocm][0]}' and '{key[0]}' share OCM barcode {ocm} in the same OCM pool."
+                    )
+                seen[ocm] = key
 
     def validate_consistent_chemistry(self):
         chemistries = {}
@@ -335,7 +432,7 @@ def check_samplesheet(file_in):
             )
             sys.exit(1)
         # Validate each row.
-        checker = RowChecker()
+        checker = RowChecker(has_ocm_col="OCM" in reader.fieldnames)
         for i, row in enumerate(reader):
             try:
                 checker.validate_and_transform(row)
@@ -344,6 +441,7 @@ def check_samplesheet(file_in):
                 sys.exit(1)
         try:
             checker.validate_consistent_chemistry()
+            checker.validate_ocm_pools()
         except AssertionError as error:
             logger.critical(f"{str(error)}")
             sys.exit(1)

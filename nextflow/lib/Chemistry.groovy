@@ -4,6 +4,8 @@ class Chemistry {
         '10x'     : '10X',
         '10xv2'   : '10Xv2',
         '10xv3'   : '10Xv3',
+        '10xv4'   : '10Xv4',
+        '10xv4ocm': '10Xv4OCM',
         'droplet' : 'Droplet',
         'scalebio': 'ScaleBio',
         'smart'   : 'Smart',
@@ -15,6 +17,8 @@ class Chemistry {
         '10X'     : 'star_10X',
         '10Xv2'   : 'star_10X',
         '10Xv3'   : 'star_10X',
+        '10Xv4'   : 'star_10X',
+        '10Xv4OCM': 'star_10X',
         'Droplet' : 'star_droplet',
         'ScaleBio': 'star_scalebio',
         'Smart'   : 'star_smart',
@@ -49,7 +53,38 @@ class Chemistry {
             geometry = mergeGeometry(key, geometry, parsed)
             options = parsed
         }
-        return [name: key, mode: mode, geometry: geometry, starOptions: options, cutadapt: cutadaptOf(key, definition)]
+        return [name: key, mode: mode, geometry: geometry, starOptions: options, cutadapt: cutadaptOf(key, definition), ocm: ocmOf(key, definition)]
+    }
+
+    /** True if the resolved chemistry is a 10x On-Chip Multiplexing chemistry (has OCM inclusion lists). */
+    static boolean isOcm(Map resolved) {
+        return resolved?.ocm != null
+    }
+
+    private static Map ocmOf(String key, Map definition) {
+        def source = definition.ocm
+        if (source == null) {
+            return null
+        }
+        if (!(source instanceof Map) || source.isEmpty()) {
+            throw new IllegalArgumentException("chemistry '${key}' ocm must be a non-empty map of OCM barcode id to inclusion list path")
+        }
+        def lists = new LinkedHashMap()
+        source.each { id, path ->
+            def name = id.toString().trim().toUpperCase()
+            if (!(name ==~ /OB[1-9][0-9]*/)) {
+                throw new IllegalArgumentException("chemistry '${key}' ocm has invalid OCM barcode id '${id}', use OB1, OB2, ...")
+            }
+            def text = path?.toString()?.trim()
+            if (!text) {
+                throw new IllegalArgumentException("chemistry '${key}' ocm barcode ${name} has no inclusion list path")
+            }
+            lists[name] = text
+        }
+        if (definition.geometry == null) {
+            throw new IllegalArgumentException("chemistry '${key}' defines ocm lists but no barcode geometry")
+        }
+        return lists
     }
 
     static String starArgs(Map resolved) {
@@ -104,7 +139,8 @@ class Chemistry {
         if (alias != null && definitions.containsKey(alias)) {
             return alias
         }
-        if (requested.toUpperCase().contains('10X') && definitions.containsKey('10X')) {
+        // An unknown OCM name must not silently fall back to the non-multiplexed 10X preset.
+        if (requested.toUpperCase().contains('10X') && !requested.toUpperCase().contains('OCM') && definitions.containsKey('10X')) {
             return '10X'
         }
         throw new IllegalArgumentException("unknown chemistry '${requested}', supported chemistries are ${definitions.keySet().join(', ')}")
