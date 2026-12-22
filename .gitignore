@@ -26,3 +26,7 @@ replay_pid*
 .nextflow/
 .nextflow.log*
 __pycache__/
+
+# Cell Ranger image build inputs/outputs (10x binaries, never commit)
+/docker/cellranger/cellranger-*.tar.xz
+/docker/cellranger/*.sif
